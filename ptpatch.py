@@ -22,7 +22,14 @@ import os
 import re
 import shutil
 
+import ptpractice
+
 HOOK_REL = "GameData/SystemData/PracticeHook.txt"
+LABEL_NAME = "PT_PracticeTool.png"
+LABEL_REL = "GameData/ImageData/" + LABEL_NAME
+GBG_REL = "GameData/SystemData/GameBackGroundSystem.txt"
+GBG_OLD = "DrawSystem_RedGuage;"
+GBG_NEW = "DrawSystem_RedGuage; TR_DrawLabel; //"
 BACKUP_DIR = "GameData/PT_Backup"
 MANIFEST = BACKUP_DIR + "/manifest.txt"
 MARK = "PT_TRAINER"
@@ -33,8 +40,10 @@ STAGE_FILES = {            # stage number (menu_playstage) -> file
 STAGE_NAMES = {1: "Stage 1", 2: "Stage 2", 3: "Stage 3", 4: "Stage 4", 5: "Stage 5", 6: "Stage 6",
                7: "Unseen Area 1 (Ex1)", 8: "Unseen Area 2 (Ex2)", 9: "Unseen Area 3 (Ex3)",
                10: "Terminus (Ph)"}
-MAX_STEPS = 9
-STALL_FRAMES = 831          # 3 x the natural gauge hold (277 frames)
+MAX_STEPS = 29
+REC_BASE, REC_MAGIC, REC_EVENTS = ptpractice.REC_BASE, ptpractice.REC_MAGIC, ptpractice.REC_EVENTS
+REC_EV0, REC_FIN = ptpractice.REC_EV0, ptpractice.REC_FIN
+STALL_FRAMES = 1000000      # the multiplier gauge is held until an item is collected or an enemy is hit
 FF_LIMIT = 1800             # fast-forward gives up after 30 seconds
 NL = "\r\n"
 
@@ -124,6 +133,7 @@ class StageInfo(object):
         self.blocks = []        # per route block: list of part names in call order
         self.sites = []         # dicts: idx, arg, cands, gm, path, part (int), blk (1-based, 0 = unknown), pos
         self.boss_files = []    # unique relative paths (from the boss array)
+        self.part_regions = {}  # part call start -> source ranges the part skips over
         self.part_edits = []    # (start, end, indent, name, k, blk, bgm_stmt)
         self.boss_edits = []    # (call_start, name_end, paren_close, idx)
         self.zako_edits = []    # (start, end)
@@ -369,10 +379,15 @@ def analyze_stage(text, stage_func, valid_modes=(0, 1, 2)):
         cur0 = _music_state(ev0)
         for k, (s, e, indent, name) in enumerate(cl, start=1):
             stmt = ""
+            regs = []
             if k > 1:
+                regs.append((b + 1, cl[0][0]))
                 ev = list(ev0)
                 for j in range(k - 1):
                     pn = cl[j][3]
+                    if pn in pfun:
+                        regs.append(pfun[pn])
+                    regs.append((cl[j][1], cl[j + 1][0]))
                     if pn in pfun:
                         ev += _music_events(masked, pfun[pn][0], pfun[pn][1])
                     ev += _music_events(masked, cl[j][1], cl[j + 1][0])
@@ -381,6 +396,7 @@ def analyze_stage(text, stage_func, valid_modes=(0, 1, 2)):
                     stmt = "TR_Music(%d,BGM_PLAY);" % cur
                 elif cur is None and cur0 is not None:
                     stmt = "TR_Music(%d,BGM_FADEOUT_5);" % cur0
+            info.part_regions[s] = regs
             info.part_edits.append((s, e, indent, name, k, ordinal[b], stmt))
 
     # boss array (relative paths)
@@ -673,27 +689,49 @@ def plural_steps(text):
     return text[:m1.end()], [p for p in parts], text[m2.start():]
 
 
-def step_labels(text):
+_SCRIPT_LINE = re.compile(r"^[ \t]*#ScriptPath\[\.\\([^\]]+)\][^\r\n]*\r?\n?", re.M)
+
+
+def plural_entries(text):
+    """Every nonspell and every spellcard of a plural boss file, in fight order:
+    [(step index, script index in the step, label)]. The first one is the start of the fight."""
     ps = plural_steps(text)
     if ps is None:
         return []
-    labels = []
+    out = []
     non = spl = 0
-    for step in ps[1]:
-        names = re.findall(r"#ScriptPath\[\.\\([^\]]+)\]", step)
-        n0, s0 = non, spl
-        for n in names:
-            if re.search(r"_Normal\d*\.", n):
+    for si, step in enumerate(ps[1]):
+        for j, m in enumerate(_SCRIPT_LINE.finditer(step)):
+            name = m.group(1)
+            if re.search(r"_Normal\d*\.", name):
                 non += 1
-            elif re.search(r"_Spell\d*\.", n):
+                out.append((si, j, "Nonspell %d" % non))
+            elif re.search(r"_Spell\d*\.", name):
                 spl += 1
-        parts = []
-        if non > n0:
-            parts.append("Nonspell %s" % (str(non) if non == n0 + 1 else "%d-%d" % (n0 + 1, non)))
-        if spl > s0:
-            parts.append("Spellcard %s" % (str(spl) if spl == s0 + 1 else "%d-%d" % (s0 + 1, spl)))
-        labels.append(" + ".join(parts) or "(wait)")
-    return labels
+                out.append((si, j, "Spellcard %d" % spl))
+    return out
+
+
+def step_labels(text):
+    return [lab for _si, _j, lab in plural_entries(text)]
+
+
+def make_variant_at(text, si, j):
+    """The plural file starting at script j of step si: earlier steps and the nonspells / spellcards before
+    that script are dropped (waits and the like stay)."""
+    ps = plural_steps(text)
+    if ps is None or si >= len(ps[1]):
+        return None
+    pre, steps, suf = ps
+    step = steps[si]
+    kept, last = [], 0
+    for k, m in enumerate(_SCRIPT_LINE.finditer(step)):
+        if k < j and re.search(r"_(Normal|Spell)\d*\.", m.group(1)):
+            kept.append(step[last:m.start()])
+            last = m.end()
+    kept.append(step[last:])
+    rest = ["".join(kept)] + steps[si + 1:]
+    return pre + (NL + "#ScriptNextStep" + NL).join(x.strip("\r\n") + NL for x in rest) + suf
 
 
 def make_variant(text, k):
@@ -727,18 +765,30 @@ def hook_text(table=None):
     a("// The trainer writes TR_* common-data values and this file reads them; it also publishes TR_R_* read-outs.")
     a("let tr_last_seq=0;")
     a("let tr_zero=0;")
-    a("let tr_pow=[1,2,4,8,16,32,64,128,256,512];")
+    a("let tr_pow=[1,2,4,8,16,32,64,128,256,512,1024,2048];")
+    a("let tr_endt=0;")
+    a("let tr_lbl=false;")
+    a("let tr_kill=0;")
     a("let tr_ff=false;")
     a("let tr_ffc=0;")
     a("let tr_reached=false;")
     a("let tr_entered=false;")
     a("let tr_entry_k=-1;")
     a("let tr_stall=0;")
+    a("let tr_lasts=-1;")
     a("let tr_route_i=0;")
     a("let tr_bgm_n=-1;")
     a("let tr_nobgm=false;")
     a("let tr_nozako=false;")
     a("let tr_gen=0;")
+    a("let tr_c=[0,1,0,0,0,0,0,0,0,0,0,0,0];    // the section request as it was at the start (kept for the replay)")
+    a("let tr_frame=0;")
+    a("let tr_replay=false;")
+    a("let tr_wait_n=0;")
+    a("let tr_ev=[];")
+    a("let tr_nev=0;")
+    a("let tr_pvals=[0,0,0,0,0,0,0,0,0,0];")
+    a("let tr_fin=[0,0,0,0,0,0,0,0,0,0,0,0,0,0];")
     a("let tr_last_n=-1;")
     a("let tr_sec=false;")
     a("let tr_started=false;")
@@ -748,7 +798,7 @@ def hook_text(table=None):
     a("let tr_pub=[" + ",".join(["-12345"] * len(P.READ_KEYS)) + "];")
     a("")
     keys = ["TR_Seq", "TR_Mask", "TR_Stage", "TR_PartStart", "TR_PartBlk", "TR_BossSite", "TR_BossBlk",
-            "TR_BossPart", "TR_BossStep", "TR_Route", "TR_RouteLen", "TR_Mode", "TR_Quick", "TR_BossBgm", "TR_EnterPart"] + \
+            "TR_BossPart", "TR_BossStep", "TR_Route", "TR_RouteLen", "TR_Mode", "TR_Quick", "TR_BossBgm", "TR_EnterPart", "TR_Mark"] + \
            [P.BRIDGE_KEYS[f.ident] for f in P.FIELDS] + list(P.READ_KEYS)
     a("function TR_Ensure")
     a("{")
@@ -807,7 +857,9 @@ def hook_text(table=None):
     a("\tif(extend_bomb>0){bg=floor(itemmulti_getcount*100/extend_bomb);}")
     a("\tlet cy=floor((extend_1up-TR_B1)/TR_St1);")
     a("\tif(cy<0){cy=0;}")
-    a("\tTR_Put(0,\"TR_R_Lives\",GetPlayerLife);")
+    a("\ttr_fin=[score,GetPlayerLife-1,GetPlayerBomb,GetGraze,itempoint,itemrate_num,subrate,red,cy,up,bg,itempoint_totalcount,floor(itemmulti_totalcount),tr_frame];")
+    a("\tTR_Put(0,\"TR_R_Lives\",GetPlayerLife-1);")
+    a("\tTR_Put(12,\"TR_R_Frame\",tr_frame);")
     a("\tTR_Put(1,\"TR_R_Bombs\",GetPlayerBomb);")
     a("\tTR_Put(2,\"TR_R_Graze\",GetGraze);")
     a("\tTR_Put(3,\"TR_R_UpGauge\",up);")
@@ -821,24 +873,67 @@ def hook_text(table=None):
     a("\tTR_Put(11,\"TR_R_Ver\",%d);" % P.HOOK_VERSION)
     a("}")
     a("")
+    a("function TR_Live(let k,let d)")
+    a("{")
+    a("\treturn GetCommonDataDefault(k,d)+0;")
+    a("}")
+    a("")
+    a("// the request of the program (section, zone, route ...) as it is right now")
+    a("function TR_Snap")
+    a("{")
+    a("\ttr_c=[TR_Live(\"TR_Stage\",0),TR_Live(\"TR_PartStart\",1),TR_Live(\"TR_PartBlk\",0),TR_Live(\"TR_BossSite\",0),TR_Live(\"TR_BossBlk\",0),TR_Live(\"TR_BossPart\",0),TR_Live(\"TR_BossStep\",0),TR_Live(\"TR_Route\",0),TR_Live(\"TR_RouteLen\",0),TR_Live(\"TR_Mode\",0),TR_Live(\"TR_Quick\",0),TR_Live(\"TR_BossBgm\",0),TR_Live(\"TR_EnterPart\",0)];")
+    a("}")
+    a("")
+    a("function TR_FieldVals")
+    a("{")
+    a("\treturn [" + ",".join('TR_Live(\"%s\",0)' % P.BRIDGE_KEYS[f.ident] for f in P.FIELDS) + "];")
+    a("}")
+    a("")
+    a("// every application of practice values is logged (frame, mask, values): the replay carries the log")
+    a("function TR_Do(let m,let vals)")
+    a("{")
+    a("\tif(tr_nev<%d){tr_ev=tr_ev~[tr_frame,m]~vals;tr_nev++;}" % REC_EVENTS)
+    a("\tTR_Apply(m,vals);")
+    a("}")
+    a("")
     a("function TR_Poll")
     a("{")
     a("\tTR_Ensure;")
-    a("\tlet seq=GetCommonDataDefault(\"TR_Seq\",0)+0;")
-    a("\tif(seq!=tr_last_seq)")
+    a("\ttr_frame++;")
+    a("\tif(IsReplay)")
     a("\t{")
-    a("\t\ttr_last_seq=seq;")
-    a("\t\tif(tr_started){TR_Apply(GetCommonDataDefault(\"TR_Mask\",0)+0);}")
-    a("\t\telse{tr_pend=GetCommonDataDefault(\"TR_Mask\",0)+0;}")
+    a("\t\tif(tr_replay)")
+    a("\t\t{")
+    a("\t\t\tascent(e in 0..%d)" % REC_EVENTS)
+    a("\t\t\t{")
+    a("\t\t\t\tlet o=%d+e*%d;" % (REC_EV0, 2 + len(P.FIELDS)))
+    a("\t\t\t\tif(memory_others[o+1]>0&&memory_others[o]==tr_frame)")
+    a("\t\t\t\t{")
+    a("\t\t\t\t\tlet vs=[];")
+    a("\t\t\t\t\tascent(k in 0..%d){vs=vs~[memory_others[o+2+k]];}" % len(P.FIELDS))
+    a("\t\t\t\t\tTR_Apply(memory_others[o+1],vs);")
+    a("\t\t\t\t}")
+    a("\t\t\t}")
+    a("\t\t}")
     a("\t}")
-    a("\tif(tr_apply_t>0)")
+    a("\telse")
     a("\t{")
-    a("\t\ttr_apply_t--;")
-    a("\t\tif(tr_apply_t==0)")
-    a("\t{")
-    a("\t\t\tTR_Apply(tr_pend);")
-    a("\t\t\ttr_apply_n--;")
-    a("\t\t\tif(tr_apply_n>0){tr_apply_t=125;}")
+    a("\t\tlet seq=GetCommonDataDefault(\"TR_Seq\",0)+0;")
+    a("\t\tif(seq!=tr_last_seq)")
+    a("\t\t{")
+    a("\t\t\ttr_last_seq=seq;")
+    a("\t\t\tif(tr_started){TR_Do(TR_Live(\"TR_Mask\",0),TR_FieldVals);}")
+    a("\t\t\telse{tr_pend=TR_Live(\"TR_Mask\",0)%1024;tr_pvals=TR_FieldVals;}")
+    a("\t\t}")
+    a("\t\tif(tr_apply_t>0)")
+    a("\t\t{")
+    a("\t\t\ttr_apply_t--;")
+    a("\t\t\tif(tr_apply_t==0)")
+    a("\t\t\t{")
+    a("\t\t\t\tTR_Do(tr_pend,tr_pvals);")
+    a("\t\t\t\ttr_apply_n--;")
+    a("\t\t\t\tif(tr_apply_n>0){tr_apply_t=125;}")
+    a("\t\t\t}")
     a("\t\t}")
     a("\t}")
     a("\tif(tr_ff)")
@@ -851,17 +946,34 @@ def hook_text(table=None):
     a("\t\ttr_stall--;")
     a("\t\tmultiply_num=1000;")
     a("\t\tmultiply_delay=10000;")
+    a("\t\tlet tr_sum=itempoint_getcount+itemmulti_getcount+itempoint;")
+    a("\t\tif(!tr_ff)")
+    a("\t\t{")
+    a("\t\t\tif(tr_lasts>=0&&tr_sum!=tr_lasts){tr_stall=0;}")
+    a("\t\t\tif(GetCommonDataDefault(\"EnemyHitCount\",0)+0>0){tr_stall=0;}")
+    a("\t\t}")
+    a("\t\ttr_lasts=tr_sum;")
+    a("\t}")
+    a("\tif(tr_endt>0)")
+    a("\t{")
+    a("\t\ttr_endt--;")
+    a("\t\tif(tr_endt==0){SetCommonData(\"TR_EndNow\",0);}")
+    a("\t}")
+    a("\tif(tr_kill>0)")
+    a("\t{")
+    a("\t\ttr_kill--;")
+    a("\t\tif(tr_kill==89){SetAllowedContinueCount(0);if(GetPlayerLife>1){ExtendPlayer(1-GetPlayerLife);}}")
+    a("\t\tif(tr_kill%20==9&&GetPlayerLife>0){ShootDownPlayer;}")
     a("\t}")
     a("\tTR_Publish;")
     a("}")
     a("")
-    a("function TR_Apply(let m)")
+    a("function TR_Apply(let m,let vals)")
     a("{")
     for bit, f in enumerate(P.FIELDS):
-        key = P.BRIDGE_KEYS[f.ident]
         a("\tif(TR_Bit(m,%d))" % bit)
         a("\t{")
-        a("\t\tlet v=GetCommonDataDefault(\"%s\",0)+0;" % key)
+        a("\t\tlet v=vals[%d];" % bit)
         if f.ident == "red":
             a("\t\talternative(v)")
             a("\t\tcase(0){red_num=0;}")
@@ -880,7 +992,7 @@ def hook_text(table=None):
             a("\t\tsubrate=v;")
             a("\t\tSetCommonData(\"SubRate\",v+0);")
         elif f.ident == "lives":
-            a("\t\tExtendPlayer(v-GetPlayerLife);")
+            a("\t\tExtendPlayer(v+1-GetPlayerLife);")
         elif f.ident == "bombs":
             a("\t\tAddBomb(v-GetPlayerBomb);")
         elif f.ident == "cycle":
@@ -892,6 +1004,31 @@ def hook_text(table=None):
         elif f.ident == "graze":
             a("\t\tAddGraze(v-GetGraze);")
         a("\t}")
+    a("\ttr_lasts=-1;")
+    a("\tif(TR_Bit(m,%d))" % P.CMD_ENDPAT)
+    a("\t{")
+    a("\t\tSetCommonData(\"TR_EndNow\",1);")
+    a("\t\ttr_endt=4;")
+    a("\t}")
+    a("\tif(TR_Bit(m,%d))" % P.CMD_GAMEOVER)
+    a("\t{")
+    a("\t\ttr_kill=90;")
+    a("\t}")
+    a("}")
+    a("")
+    a("function TR_DrawLabel")
+    a("{")
+    a("\tif(!tr_lbl){LoadGraphic(current_tex~\"%s\");tr_lbl=true;}" % LABEL_NAME)
+    a("\tlet a=255;")
+    a("\tif(GetPlayerY>maxY-60){a=255+((maxY-60)-GetPlayerY)*4;}")
+    a("\tif(a<0){a=0;}")
+    a("\tSetTexture(current_tex~\"%s\");" % LABEL_NAME)
+    a("\tSetAlpha(a);")
+    a("\tSetColor(255,255,255);")
+    a("\tSetGraphicScale(1,1);")
+    a("\tSetGraphicRect(0,0,112,16);")
+    a("\tDrawGraphic((minX+maxX)/2+4,maxY-9);")
+    a("\tSetAlpha(255);")
     a("}")
     a("")
     a("function TR_Gate")
@@ -907,6 +1044,7 @@ def hook_text(table=None):
     a("\ttr_entered=false;")
     a("\ttr_entry_k=-1;")
     a("\ttr_stall=0;")
+    a("\ttr_lasts=-1;")
     a("\ttr_route_i=0;")
     a("\ttr_bgm_n=-1;")
     a("\ttr_nobgm=false;")
@@ -914,7 +1052,7 @@ def hook_text(table=None):
     a("\ttr_nozako=false;")
     a("\ttr_sec=false;")
     a("\ttr_started=true;")
-    a("\tif(tr_pend>0){tr_apply_t=6;tr_apply_n=2;}")
+    a("\tif(!IsReplay){TR_Snap;}")
     a("\tif(TR_Gate)")
     a("\t{")
     a("\t\tif(GetCommonDataDefault(\"TR_BossSite\",0)+0>0||GetCommonDataDefault(\"TR_PartStart\",1)+0>1||GetCommonDataDefault(\"TR_EnterPart\",0)+0>0||GetCommonDataDefault(\"TR_RouteLen\",0)+0>0)")
@@ -925,6 +1063,7 @@ def hook_text(table=None):
     a("\t\t\tif(GetCommonDataDefault(\"TR_BossSite\",0)+0>0){tr_nobgm=true;}")
     a("\t\t}")
     a("\t}")
+    a("\tif(!IsReplay&&tr_pend>0&&!tr_ff){tr_apply_t=6;tr_apply_n=1;}")
     a("}")
     a("")
     a("// the left/right route choice: forced bits from the program, otherwise the player's own choice")
@@ -940,19 +1079,39 @@ def hook_text(table=None):
     a("\treturn r;")
     a("}")
     a("")
-    a("// replaces GameMenu; when the program has armed a quick start, the menu is skipped")
+    a("// replaces GameMenu; when the program has armed a quick start, the menu is skipped.")
+    a("// The frames waited here and the request are stored in the replay and repeated when it is played back.")
     a("function TR_Menu")
     a("{")
     a("\tTR_Ensure;")
-    a("\tlet w=0;")
-    a("\twhile(w<40&&GetCommonDataDefault(\"TR_Quick\",0)+0==0){yield;w++;}")
-    a("\tif(GetCommonDataDefault(\"TR_Quick\",0)+0>0&&GetCommonDataDefault(\"TR_Stage\",0)+0>0)")
+    a("\tlet have=false;")
+    a("\tif(IsReplay)")
     a("\t{")
-    a("\t\tmenu_playstage=GetCommonDataDefault(\"TR_Stage\",0)+0;")
+    a("\t\ttr_replay=true;")
+    a("\t\tif(length(memory_others)>%d&&memory_others[%d]==%d)" % (REC_BASE + 16, REC_BASE, REC_MAGIC))
+    a("\t\t{")
+    a("\t\t\thave=true;")
+    a("\t\t\ttr_wait_n=memory_others[%d];" % (REC_BASE + 2))
+    a("\t\t\ttr_c=[" + ",".join("memory_others[%d]" % (REC_BASE + 4 + k) for k in range(13)) + "];")
+    a("\t\t\tlet w=0;")
+    a("\t\t\twhile(w<tr_wait_n){yield;w++;}")
+    a("\t\t}")
+    a("\t}")
+    a("\telse")
+    a("\t{")
+    a("\t\tlet w=0;")
+    a("\t\twhile(w<40&&TR_Live(\"TR_Quick\",0)==0){yield;w++;}")
+    a("\t\ttr_wait_n=w;")
+    a("\t\tTR_Snap;")
+    a("\t\ttr_pvals=TR_FieldVals;")
+    a("\t}")
+    a("\tif(tr_c[10]>0&&tr_c[0]>0)")
+    a("\t{")
+    a("\t\tmenu_playstage=tr_c[0];")
     a("\t\tif(menu_playstage==10){gamemode=3;}")
     a("\t\telse")
     a("\t\t{")
-    a("\t\t\tlet m=GetCommonDataDefault(\"TR_Mode\",0)+0;")
+    a("\t\t\tlet m=tr_c[9];")
     a("\t\t\tif(m>0){gamemode=m-1;}")
     a("\t\t\telse if(tuning_difficulty<3){gamemode=tuning_difficulty;}")
     a("\t\t\telse{gamemode=0;}")
@@ -964,10 +1123,27 @@ def hook_text(table=None):
     a("\t\tcase(1){extend_1up=1000;extend_bomb=1400;}")
     a("\t\tcase(2){extend_1up=1200;extend_bomb=1400;}")
     a("\t\tcase(3){extend_1up=1500;extend_bomb=1500;itempoint=500000;}")
-    a("\t\ttr_last_seq=GetCommonDataDefault(\"TR_Seq\",0)+0;")
-    a("\t\ttr_pend=GetCommonDataDefault(\"TR_Mask\",0)+0;")
+    a("\t\tif(!IsReplay)")
+    a("\t\t{")
+    a("\t\t\ttr_last_seq=GetCommonDataDefault(\"TR_Seq\",0)+0;")
+    a("\t\t\ttr_pend=TR_Live(\"TR_Mask\",0)%1024;")
+    a("\t\t}")
     a("\t}")
     a("\telse{GameMenu;}")
+    a("}")
+    a("")
+    a("// what MemorySave stores in the replay file: the request, the frames waited, every application of")
+    a("// practice values (frame, mask, values) and the final values of the run")
+    a("function TR_ReplayOthers(let base)")
+    a("{")
+    a("\tlet r=base;")
+    a("\twhile(length(r)<%d){r=r~[0];}" % REC_BASE)
+    a("\tr=r~[%d,%d,tr_wait_n,tr_nev]~tr_c;" % (REC_MAGIC, ptpractice.REC_VERSION))
+    a("\tr=r~tr_ev;")
+    a("\tlet pad=%d-tr_nev;" % REC_EVENTS)
+    a("\twhile(pad>0){r=r~[%s];pad--;}" % ",".join(["0"] * ptpractice.REC_EVSIZE))
+    a("\tr=r~[1]~tr_fin;")
+    a("\treturn r;")
     a("}")
     a("")
     a("// called in front of every body-level PartN; call: false = skip that part")
@@ -1021,7 +1197,12 @@ def hook_text(table=None):
     a("// the fast-forward is over: tasks that were started during it must not go on")
     a("function TR_FFEnd")
     a("{")
-    a("\tif(tr_ff){tr_ff=false;tr_gen++;}")
+    a("\tif(tr_ff)")
+    a("\t{")
+    a("\t\ttr_ff=false;")
+    a("\t\ttr_gen++;")
+    a("\t\tif(!IsReplay&&tr_pend>0){tr_apply_t=6;tr_apply_n=1;}")
+    a("\t}")
     a("}")
     a("")
     a("function TR_TW(let g,let n)")
@@ -1134,7 +1315,14 @@ def hook_text(table=None):
     a("\treturn r;")
     a("}")
     a("")
-    return NL.join(L) + NL
+    text = NL.join(L) + NL
+    # the request is read once (TR_Snap, or from the replay) and every later use reads that copy
+    idx = dict((k, i) for i, k in enumerate(["Stage", "PartStart", "PartBlk", "BossSite", "BossBlk", "BossPart",
+                                             "BossStep", "Route", "RouteLen", "Mode", "Quick", "BossBgm",
+                                             "EnterPart"]))
+    text = re.sub(r'GetCommonDataDefault\("TR_(%s)",-?\d+\)(?:\+0)?' % "|".join(idx),
+                  lambda m: "tr_c[%d]" % idx[m.group(1)], text)
+    return text
 
 
 # ----------------------------------------------------------------------------------
@@ -1226,6 +1414,9 @@ def preview(root):
 
 
 WAIT_OLD = "function wait(let n){loop(n){yield;}}"
+BOSS_OLD = "if(spelltimer<=0){AddLife(-GetEnemyLife);}"
+BOSS_NEW = ('if(spelltimer<=0){AddLife(-GetEnemyLife);} '
+            'if(GetCommonDataDefault("TR_EndNow",0)+0==1){SetCommonData("TR_EndNow",0);AddLife(-GetEnemyLife);} //' + MARK)
 WAIT_NEW = "function wait(let n){if(tr_ff){yield;}else{loop(n){yield;}}} //" + MARK
 
 
@@ -1281,6 +1472,42 @@ def install(root, log=None):
     write_text(_p(root, rel), t.replace(WAIT_OLD, WAIT_NEW, 1))
     log("patched " + rel)
 
+    # 3b. the replay file carries the request, the logged values and the final values
+    rel = "GameData/SystemData/GameMemorySystem.txt"
+    need(rel)
+    t = read_text(_p(root, rel))
+    a3 = 'SetCommonData("Memory_Others",replay_others);'
+    if t.count(a3) != 1:
+        raise PatchError("GameMemorySystem.txt does not contain the expected replay save line")
+    _backup(root, rel, manifest)
+    write_text(_p(root, rel), t.replace(a3, 'SetCommonData("Memory_Others",TR_ReplayOthers(replay_others)); //' + MARK, 1))
+    log("patched " + rel)
+
+    # 3b2. the "Practice tool" label drawn between the gauges (shows in every recording made with this tool)
+    need(GBG_REL)
+    t = read_text(_p(root, GBG_REL))
+    if GBG_OLD not in t:
+        raise PatchError("GameBackGroundSystem.txt does not contain the expected gauge drawing call")
+    _backup(root, GBG_REL, manifest)
+    write_text(_p(root, GBG_REL), t.replace(GBG_OLD, GBG_NEW + MARK, 1))
+    import ptlabel
+    png, how = ptlabel.make_png()
+    os.makedirs(os.path.dirname(_p(root, LABEL_REL)), exist_ok=True)
+    with open(_p(root, LABEL_REL), "wb") as f:
+        f.write(png)
+    manifest.append("A " + LABEL_REL)
+    log("practice tool label written (%s)" % how)
+
+    # 3c. "end this pattern now": the boss main loop obeys the TR_EndNow flag set by the hook
+    rel = "GameData/EnemyData/EnemyBossMainLoop.txt"
+    need(rel)
+    t = read_text(_p(root, rel))
+    if BOSS_OLD not in t:
+        raise PatchError("EnemyBossMainLoop.txt does not contain the expected pattern-end line")
+    _backup(root, rel, manifest)
+    write_text(_p(root, rel), t.replace(BOSS_OLD, BOSS_NEW, 1))
+    log("patched " + rel)
+
     # 4. stages
     table = {}
     for num, name in sorted(STAGE_FILES.items()):
@@ -1295,6 +1522,10 @@ def install(root, log=None):
             continue
         edits = [(info.open_idx + 1, info.open_idx + 1, " TR_StageInit;")]
         for (s, e, indent, pname, k, blk, stmt) in info.part_edits:
+            # a boss sets the bullet clip to 32 for good; jumping past one has to leave the same clip behind
+            skipped_boss = any(r[0] <= st_["pos"] < r[1] for r in info.part_regions.get(s, []) for st_ in info.sites)
+            if skipped_boss:
+                stmt += "SetShotAutoDeleteClip(32,32,32,32);"
             pre = "if(TR_Entry(%d)){%s}" % (k, stmt) if stmt else ""
             edits.append((s, e, "%sif(TR_PartGo(%d,%d,%d)){%s%s;}" % (indent, k, blk, int(pname[4:]), pre, pname)))
         bgm_of = dict((x["idx"], x["bgm"]) for x in info.sites)
@@ -1341,16 +1572,17 @@ def install(root, log=None):
             if not os.path.exists(_p(root, src_rel)) or not src_rel.endswith(".txt"):
                 continue
             st = read_text(_p(root, src_rel))
-            ps = plural_steps(st)
-            n_steps = len(ps[1]) if ps else 0
+            ents = plural_entries(st)
             made = 0
-            for k in range(1, min(n_steps, MAX_STEPS + 1)):
-                v = make_variant(st, k)
+            for v_, (si_, j_, _lab) in enumerate(ents[:MAX_STEPS + 1]):
+                if v_ == 0:
+                    continue
+                v = make_variant_at(st, si_, j_)
                 if v is None:
                     continue
-                vrel = src_rel[:-4] + "_TR%d.txt" % k
+                vrel = src_rel[:-4] + "_TR%d.txt" % v_
                 write_text(_p(root, vrel), v)
-                made = k
+                made = v_
                 if ("A " + vrel) not in manifest:
                     manifest.append("A " + vrel)
             steps_avail[rp] = made

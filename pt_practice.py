@@ -27,6 +27,7 @@ import ptbonus
 import ptcd
 import ptgame
 import ptlive
+import pthotkey
 import ptoverlay
 import ptpatch
 import ptpractice as P
@@ -105,6 +106,14 @@ def find_save(root_or_dnh):
     return cands
 
 
+KEY_DEFAULTS = [("window", "F1"), ("overlay", "F2"), ("apply", "F5"), ("section", "F6"), ("endpat", "F3"),
+                ("gameover", "F4")]
+INI_KEY = {"window": "hotkey", "overlay": "overlay_key"}        # names used by older versions
+KEY_LABELS = {"window": "Open / hide this window", "overlay": "Show / hide the live window",
+              "apply": "Apply practice values", "section": "Apply the section",
+              "endpat": "End the boss pattern / spellcard", "gameover": "Instant game over (to replay saving)"}
+
+
 # ----------------------------------------------------------------------------------
 # controller (no GUI; used by the CLI, the GUI and the tests)
 # ----------------------------------------------------------------------------------
@@ -123,13 +132,13 @@ class Controller(object):
         self.save_path = self.ini.get("save_path", "")
         self.auto_install = self.ini.get("auto_install", "1") != "0"
         self.score_style = self.ini.get("score_style", "jp") if self.ini.get("score_style") in ptoverlay.STYLES else "comma"
-        self.hotkey = self.ini.get("hotkey", "F1") if self.ini.get("hotkey") in ptoverlay.HOTKEYS else "F1"
         self.overlay_on = self.ini.get("overlay", "1") != "0"
         self.keep_setup = self.ini.get("keep_setup", "0") == "1"
         z = self.ini.get("zone", "0")
         self.zone = int(z) if z in ("0", "1", "2") else 0              # Standard / Advanced / Unlimited
-        self.overlay_key = self.ini.get("overlay_key", "F2") if self.ini.get("overlay_key") in ptoverlay.HOTKEYS else "F2"
-        self.uninstall_on_exit = self.ini.get("uninstall_on_exit", "1") != "0"
+        self.keys = {}
+        for name, dflt in KEY_DEFAULTS:
+            self.keys[name] = pthotkey.normalize(self.ini.get(INI_KEY.get(name, "key_" + name), dflt)) or dflt
         self.armed = None            # last section + values sent, re-sent after a restart of the script
         self.auto_tried = False
         self.last_status = None
@@ -176,6 +185,41 @@ class Controller(object):
         self.proc, self.live, self.bridge, self.pid = None, None, None, 0
         self.status_text = why
         self.auto_tried = False
+
+    # --- hook commands ------------------------------------
+    def hook_ready(self):
+        st = self.last_status
+        return bool(st and st.get("ok") and st.get("hook") and self.bridge is not None)
+
+    def command(self, which):
+        """which: 'endpat' or 'gameover'. Needs the hook. Returns a message for the log."""
+        if not self.hook_ready():
+            return "needs the hook running in the game (restart the script after it is installed)"
+        st = self.last_status.get("read", {})
+        if not st.get("TR_R_Stage"):
+            return "no stage is running"
+        bit = P.CMD_ENDPAT if which == "endpat" else P.CMD_GAMEOVER
+        r = self.bridge.send_command(bit)
+        if r:
+            return "problem: " + str(r)
+        return "boss pattern ended" if which == "endpat" else "game over requested"
+
+    def rebind(self, name, spec):
+        """Bind a key text such as 'Ctrl+F5' to an action. A key already used by another action is swapped over.
+        Returns (ok, message)."""
+        spec = pthotkey.normalize(spec)
+        if spec is None:
+            return False, "not a valid key"
+        old = self.keys[name]
+        msg = "%s = %s" % (KEY_LABELS[name], spec)
+        for other, cur in list(self.keys.items()):
+            if other != name and cur == spec:
+                self.keys[other] = old
+                self.set_pref(INI_KEY.get(other, "key_" + other), old)
+                msg += " (%s now uses %s)" % (KEY_LABELS[other], old)
+        self.keys[name] = spec
+        self.set_pref(INI_KEY.get(name, "key_" + name), spec)
+        return True, msg
 
     def set_pref(self, key, value):
         self.ini[key] = value
@@ -332,6 +376,13 @@ def cmd_replay(args):
         return 1
     for f in P.FIELDS:
         print("%-18s %8d" % (f.label, info.profile[f.ident]))
+    rec = info.record
+    if rec:
+        print("PT Practice record: section %r, frames waited %d" % (rec["section"], rec["wait"]))
+        for ev in rec["events"]:
+            print("  frame %d applied %r" % (ev["frame"], ev["values"]))
+        if rec["final"]:
+            print("final values:", ", ".join("%s=%s" % (k, rec["final"][k]) for k in P.FINAL_FIELDS))
     if args.apply:
         c = Controller()
         if args.save:
@@ -447,6 +498,28 @@ def selftest():
         info = P.read_replay(p)
         check(info.profile is not None and info.profile["base"] == 77000 and info.profile["graze"] == 120,
               "replay settings extracted (%s container)" % name)
+    # a replay carrying the hook's record: request, logged values, final values
+    rec_arr = list(cdr.get("Memory_Others"))
+    rec_arr = (rec_arr + [0.0] * 20)[:20] + [7777.0, 1.0, 12.0, 2.0] + \
+        [8.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 3.0, 2.0, 1.0, 0.0, 0.0]
+    ev_ = [6.0, 3.0] + [0.0, 50000.0] + [0.0] * 8, [131.0, 3.0] + [0.0, 50000.0] + [0.0] * 8
+    for e_ in ev_:
+        rec_arr += list(e_)
+    rec_arr += [0.0] * (P.REC_EVSIZE * (P.REC_EVENTS - 2))
+    rec_arr += [1.0, 123456789012.0, 2.0, 1.0, 40.0, 61000.0, 5.0, 300.0, 2.0, 3.0, 55.0, 12.0, 900.0, 800.0, 3600.0]
+    cdx = P.new_save()
+    cdx.set("Memory_Others", rec_arr)
+    pr_ = os.path.join(d, "rr.dat")
+    with open(pr_, "wb") as f:
+        f.write(b"RPY" + ptcd.build(cdx)[12:])
+    ri_ = P.read_replay(pr_)
+    rc_ = ri_.record
+    check(rc_ is not None and rc_["wait"] == 12 and rc_["section"]["stage"] == 8 and rc_["section"]["route_len"] == 3
+          and len(rc_["events"]) == 2 and rc_["events"][1]["frame"] == 131
+          and rc_["events"][0]["values"] == {"red": 0, "base": 50000}
+          and rc_["final"] is not None and rc_["final"]["score"] == 123456789012 and rc_["final"]["frames"] == 3600,
+          "the hook's replay record (request, logged values, final values) is read: %r" % (rc_,))
+    check(P.read_replay(p).record is None, "a replay without the hook's record reports none")
     with open(p, "wb") as f:
         f.write(b"nothing here" * 10)
     check(P.read_replay(p).profile is None, "a file with no settings is reported, not guessed")
@@ -462,13 +535,80 @@ def selftest():
           and ptoverlay.place_beside((1500, 50, 1900, 530), 180, 160, 1920, 1080)[0] == 1316,
           "overlay sits right of the game window, or left when the screen edge is in the way")
 
+    # lives offset, commands, defaults
+    import ptlive as _pl
+    ht = ptpatch.hook_text() if hasattr(ptpatch, "hook_text") else ""
+    check("ExtendPlayer(v+1-GetPlayerLife)" in ht and 'TR_R_Lives",GetPlayerLife-1' in ht,
+          "lives: the hook sets and reports the lives shown on screen (engine value minus one)")
+    check("tr_kill=90" in ht and 'SetCommonData("TR_EndNow",1)' in ht and "ShootDownPlayer" in ht,
+          "hook: game over and end-pattern commands exist")
+    gsim = _pl.SimGame()
+    cc = Controller(demo=True)
+    cc.attach()
+    cc.poll()
+    check(cc.command("gameover").startswith("no stage") or cc.command("gameover").startswith("needs"), "commands refuse without a running stage")
+    gsim.tick()
+    check(gsim.live.find("TR_R_Frame")[0] is not None, "frame counter is published")
+    br = _pl.Bridge(gsim.live)
+    check(not br.send_command(P.CMD_ENDPAT), "command bit is sent")
+    gsim.tick()
+    check(gsim.commands == [P.CMD_ENDPAT], "hook sees the end-pattern command")
+    br.send_command(P.CMD_GAMEOVER)
+    gsim.tick()
+    check(gsim.commands == [P.CMD_ENDPAT, P.CMD_GAMEOVER], "hook sees the game-over command")
+    dp = P.default_profile()
+    check([dp[k] for k in ("red", "base", "multiply", "subrate", "lives", "bombs")] == [0, 10000, 1, 100, 2, 2],
+          "default practice values")
+
+    # key bindings
+    import pthotkey as _hk
+    check(_hk.normalize("ctrl+shift+a") == "Ctrl+Shift+A" and _hk.normalize("f5") == "F5" and _hk.normalize("num5") == "Num5"
+          and _hk.normalize("Space") == "Space" and _hk.normalize("nonsense") is None, "key texts parse and normalise")
+    held = set()
+    fake = lambda vk: 0x8000 if vk in held else 0
+    b_ = _hk.parse("Ctrl+F5")
+    held.update([0x74])
+    check(_hk.is_down(b_, fake)[0] is False and _hk.is_down(_hk.parse("F5"), fake)[0] is True,
+          "plain F5 fires without Ctrl, Ctrl+F5 does not")
+    held.update([0x11])
+    check(_hk.is_down(b_, fake)[0] is True and _hk.is_down(_hk.parse("F5"), fake)[0] is False,
+          "modifiers must match exactly")
+    held.clear()
+    held.update([0x41, 0x10])
+    check(_hk.poll_capture(fake) == "Shift+A", "key capture reads the held combination")
+    ck = Controller(demo=True)
+    ok1, _m = ck.rebind("endpat", "Ctrl+Space")
+    ok2, _m = ck.rebind("gameover", "Ctrl+Space")
+    check(ok1 and ok2 and ck.keys["gameover"] == "Ctrl+Space" and ck.keys["endpat"] == "F4" and not ck.rebind("apply", "zzz")[0],
+          "binding a key that is taken swaps the two; invalid keys are refused")
+    check(set(ck.keys) == set(n for n, _d in KEY_DEFAULTS) and len(set(ck.keys.values())) == len(ck.keys),
+          "every action has its own key")
+    # gauge stall and bullet clip
+    check("tr_stall=0;}" in ht and "EnemyHitCount" in ht and ptpatch.STALL_FRAMES > 100000,
+          "multiplier gauge is held until an item is collected or an enemy is hit")
+
+    # restart marker: set by every send, blanked by a restart of the script, so a send is never repeated while it is intact
+    gm = _pl.SimGame()
+    bm = _pl.Bridge(gm.live)
+    gm.tick()
+    st0 = bm.status()
+    check(st0["mark"] == 0.0, "marker starts blank")
+    bm.send_section(2, quick=False)
+    check(bm.status()["mark"] == 1.0, "a send leaves the marker set (menu not skipped: quick flag stays 0)")
+    check(bm.status()["quick"] == 0.0, "quick flag alone cannot tell a restart (it is 0 here too)")
+    # label picture
+    import ptlabel
+    png_, how_ = ptlabel.make_png()
+    check(png_[:8] == b"\x89PNG\r\n\x1a\n" and how_ in ("fallback", ptlabel.FACE), "practice tool label picture is available")
+    check("TR_DrawLabel" in ht and "PT_PracticeTool.png" in ht, "hook draws the practice tool label")
+
     # clear bonus
     b4 = ptbonus.calc(4, 1000, 1000, 300000, 400, 3, 2, 5)
     check(b4.sub == 2 and b4.rate == 2000000 and b4.clear == 4e12 and b4.base == 6e12
-          and b4.lifeline == 14 * 111 * 1000 * 2000000 * 4 and b4.final_score == 5 + b4.total,
+          and b4.lifeline == 18 * 111 * 1000 * 2000000 * 4 and b4.final_score == 5 + b4.total,
           "clear bonus: normal stage formulas")
     b10 = ptbonus.calc(10, 1000, 1000, 300000, 400, 3, 2, 0)
-    check(b10.sub == 1 and b10.rate == 1000000 and b10.lifeline == 14 * 111 * 1000 * 1000000 * 10
+    check(b10.sub == 1 and b10.rate == 1000000 and b10.lifeline == 18 * 111 * 1000 * 1000000 * 10
           and b10.base == 3000 * 1000000 * 1000, "clear bonus: Terminus ignores the sub rate")
     check(ptbonus.calc(2, 10, 10, 10000, 100, 0, 0).sub == 1.0 and ptbonus.calc(2, 10, 10, 10000, 300, 0, 0).sub == 1.5,
           "sub rate factor is SubRate/200 floored at 1")
@@ -561,7 +701,7 @@ def selftest():
         check("TR_TW(tr_g1,50);" in ex2t and "task zako_f1(let bx,let by,let spd,let ag,let l,let wt)\n\t{ let tr_g"
               in ex2t.replace("\r\n", "\n"), "zako-spawning tasks stop after a fast-forward ends")
         _bl = ptpatch.stage_report(root, 0)[8]["bosses"][0]["steps"]
-        check(_bl[0] == "Nonspell 1 + Spellcard 1" and all("Remilia" not in x_ for x_ in _bl),
+        check(_bl[:3] == ["Nonspell 1", "Spellcard 1", "Spellcard 2"] and all("Remilia" not in x_ for x_ in _bl),
               "step labels are nonspells and spellcards only: %r" % (_bl,))
         check("if(!tr_ff&&!tr_nozako){CreateEnemyFromFile" in hk and "tr_nozako=true;" in hk
               and "function TR_TW" in hk, "stage boss silences zakos")
@@ -575,9 +715,9 @@ def selftest():
         check(len(ex2) == 17 and "Part 8A" in ex2 and "Part 11B" in ex2 and "Part 12 (boss part)" in ex2,
               "Unseen Area 2 lists every part of the tree (A/B places)")
         check([f.default for f in P.FIELDS if f.ident in ("red", "base", "multiply", "subrate", "lives", "bombs")]
-              == [0, 10000, 1, 100, 3, 2], "practice defaults")
-        check("if(TR_PartGo(2,1,2)){if(TR_Entry(2)){TR_Music(0,BGM_PLAY);}Part2;}" in tph
-              and "if(TR_PartGo(5,1,5)){if(TR_Entry(5)){TR_Music(1,BGM_PLAY);}Part5;}" in tph
+              == [0, 10000, 1, 100, 2, 2], "practice defaults")
+        check("if(TR_PartGo(2,1,2)){if(TR_Entry(2)){TR_Music(0,BGM_PLAY);SetShotAutoDeleteClip(32,32,32,32);}Part2;}" in tph
+              and "if(TR_PartGo(5,1,5)){if(TR_Entry(5)){TR_Music(1,BGM_PLAY);SetShotAutoDeleteClip(32,32,32,32);}Part5;}" in tph
               and "if(TR_PartGo(1,1,1)){Part1;}" in tph,
               "Terminus restores BGM 0 at part 2 and BGM 1 from part 4 on")
         gl = ptpatch.read_text(os.path.join(gd, "SystemData", "GameLocalData.txt"))
@@ -633,18 +773,51 @@ def selftest():
         s4 = rep[4]
         check([p_["routes"][0]["bits"] if p_["routes"] else None for p_ in s4["parts"]][::3] == [[1], [0], None],
               "Stage 4 route blocks map to left / right / no choice")
+        t1 = ptpatch.read_text(os.path.join(gd, "StageData", "Stage1.txt"))
+        check("TR_Entry(2)){SetShotAutoDeleteClip(32,32,32,32);}Part2;" in t1,
+              "Stage 1 part 2 start restores the 32px bullet clip the skipped boss would have set")
+        check("SetShotAutoDeleteClip" not in ptpatch.read_text(os.path.join(gd, "StageData", "Stage4.txt")),
+              "stages without a skipped boss get no clip change")
+        check(os.path.exists(os.path.join(gd, "ImageData", ptpatch.LABEL_NAME)) and
+              "TR_DrawLabel;" in ptpatch.read_text(os.path.join(gd, "SystemData", "GameBackGroundSystem.txt")),
+              "install writes the practice tool label and draws it")
         ptpatch.install(root)       # second install must not stack patches
         t4 = ptpatch.read_text(os.path.join(gd, "StageData", "Stage4.txt"))
         check(t4.count("TR_PartGo(") == 9 and "TR_Boss(TR_Boss" not in t4 and t4.count("TR_StageInit") == 1,
               "re-install is idempotent")
         ptpatch.uninstall(root)
-        check(snap() == before, "uninstall restores every file byte for byte")
+        check(snap() == before and not os.path.exists(os.path.join(gd, "ImageData", ptpatch.LABEL_NAME)),
+              "uninstall restores every file byte for byte and removes the label")
     else:
         print("SKIP  patcher tests on the real scripts (set PT_SCRIPT_TREE to the GameData folder)")
     variant = ptpatch.make_variant(
         "#ScriptPathData\r\n#ScriptPath[.\\a.txt]\r\n#ScriptNextStep\r\n#ScriptPath[.\\b.txt]\r\n"
         "#ScriptNextStep\r\n#ScriptPath[.\\c.txt]\r\n#EndScriptPathData\r\n", 1)
     check("a.txt" not in variant and "b.txt" in variant and "c.txt" in variant, "plural variant drops the first step")
+
+    # enemy queue
+    import ptqueue
+    img_ = ptqueue.build_image({0: {"id": 1, "path": "C:\\g\\GameData\\SystemData\\SetExtendItem.txt"},
+                                2: {"id": 2, "path": "C:\\g\\GameData\\EnemyData\\Zako\\Stage4\\Enemy043.txt"},
+                                5: {"id": 3, "path": "C:\\g\\x.txt", "vanish": 1}})
+    check(ptqueue.check_version(img_.read) is None, "queue: the fake image passes the version check")
+    sn_ = ptqueue.decode_snapshot(img_.read)
+    check(sn_.ok and sorted(e.slot for e in sn_.enemies) == [0, 2, 5], "queue: slots decoded")
+    ptqueue.classify(sn_, ptqueue.DEFAULT_CANCELLERS, lambda p_: "Enemy043" in p_)
+    b_ = sn_.by_slot()
+    check(b_[0].canceller and b_[2].zero and b_[2].exposed and not b_[5].zero, "queue: canceller / zero-delay / exposed")
+    check(ptqueue.cell_style(b_[2])[0] == ptqueue.COLORS["zero"] and ptqueue.cell_style(None)[0] == ptqueue.COLORS["empty"],
+          "queue: zero-delay enemies get their own colour")
+    zt_ = ("task MainThread_Standard{ let delay=10; SetEnemyShot01(1,2,3,4,5,delay);}\n"
+           "task MainThread_Unlimited{ let delay=0; SetEnemyShot01(1,2,3,4,5,delay);}\n")
+    check(ptqueue.zero_delay_modes(zt_) == set([2]), "queue: zero delay found per difficulty thread")
+    if src and os.path.isdir(src):
+        sc_ = ptqueue.DelayScan(os.path.dirname(gd))
+        p43 = os.path.join(src, "EnemyData", "Zako", "Stage4", "Enemy043.txt")
+        sc_.mode = 2
+        z2_ = sc_.is_zero(p43)
+        sc_.mode = 0
+        check(z2_ and not sc_.is_zero(p43), "queue: Enemy043 has zero-delay shots on Unlimited only")
 
     print("\n%d failure(s)" % len(fails))
     return 1 if fails else 0
@@ -668,7 +841,9 @@ def run_gui(args):
     root = tk.Tk()
     root.title("PT Practice - Phantasmagoria Trues")
     root.configure(bg=COL["bg"])
-    root.geometry("820x640")
+    # 635 px wide, as tall as the screen allows (title bar and taskbar are left free)
+    root.geometry("635x%d+0+0" % max(480, root.winfo_screenheight() - 70))
+    root.minsize(560, 420)
     st = ttk.Style()
     try:
         st.theme_use("clam")
@@ -676,7 +851,7 @@ def run_gui(args):
         pass
     st.configure(".", background=COL["bg"], foreground=COL["fg"], fieldbackground=COL["panel"])
     st.configure("TNotebook", background=COL["bg"])
-    st.configure("TNotebook.Tab", background="#313843", foreground=COL["fg"], padding=(10, 4))
+    st.configure("TNotebook.Tab", background="#313843", foreground=COL["fg"], padding=(6, 4))
     st.map("TNotebook.Tab", background=[("selected", "#3b4a63")])
     for w in ("TLabel", "TCheckbutton", "TFrame", "TLabelframe", "TLabelframe.Label"):
         st.configure(w, background=COL["bg"], foreground=COL["fg"])
@@ -715,20 +890,34 @@ def run_gui(args):
     hf = ttk.LabelFrame(t_game, text="Live values read from the game")
     hf.pack(fill="x", padx=10, pady=10)
     hud_items = [(k, ptlive.HUD_LABELS[k]) for k in ptlive.HUD_KEYS] + list(ptlive.READ_LABELS)
-    for i, (k, lab) in enumerate(hud_items):
-        ttk.Label(hf, text=lab).grid(row=i // 3, column=(i % 3) * 2, sticky="e", padx=(10, 4), pady=3)
-        hud[k] = ttk.Label(hf, text="-", width=24 if k == "Score" else 12)
-        hud[k].grid(row=i // 3, column=(i % 3) * 2 + 1, sticky="w")
-    ttk.Label(hf, text="Point items / rate items are counted outside boss fights, like the game's own gauges. "
-              "Lives, bombs, graze, gauges and counts need the hook running.", style="Dim.TLabel",
-              wraplength=760).grid(row=(len(hud_items) + 2) // 3, column=0, columnspan=6, sticky="w", padx=10, pady=(2, 6))
+    hud_cells = []
+    for k, lab in hud_items:
+        l1 = ttk.Label(hf, text=lab)
+        hud[k] = ttk.Label(hf, text="-", width=12 if k != "Score" else 22)
+        hud_cells.append((l1, hud[k]))
+    hud_cols = {"n": 0}
+
+    def layout_hud(_e=None):
+        """As many label/value pairs per row as the window is wide (1 to 3)."""
+        w = hf.winfo_width()
+        n = 3 if w >= 700 else (2 if w >= 400 else 1)
+        if n == hud_cols["n"]:
+            return
+        hud_cols["n"] = n
+        for c in range(6):
+            hf.columnconfigure(c, weight=1 if c % 2 else 0)
+        for i, (l1, l2) in enumerate(hud_cells):
+            l1.grid(row=i // n, column=(i % n) * 2, sticky="e", padx=(8, 4), pady=2)
+            l2.grid(row=i // n, column=(i % n) * 2 + 1, sticky="w")
+    hf.bind("<Configure>", layout_hud)
+    layout_hud()
     ff = ttk.LabelFrame(t_game, text="Files")
     ff.pack(fill="x", padx=10, pady=4)
     root_var = tk.StringVar(value=ctl.game_root)
     save_var = tk.StringVar(value=ctl.save_path)
     ttk.Label(ff, text="Game folder (contains GameData)").grid(row=0, column=0, sticky="w", padx=8, pady=4)
-    tk.Entry(ff, textvariable=root_var, width=48, bg=COL["panel"], fg=COL["fg"], relief="flat",
-             insertbackground=COL["fg"]).grid(row=0, column=1, padx=4)
+    tk.Entry(ff, textvariable=root_var, width=20, bg=COL["panel"], fg=COL["fg"], relief="flat",
+             insertbackground=COL["fg"]).grid(row=0, column=1, padx=4, sticky="we")
 
     def pick_root():
         d = filedialog.askdirectory(title="Folder that contains GameData")
@@ -740,8 +929,9 @@ def run_gui(args):
             refresh_hook()
     ttk.Button(ff, text="Browse...", command=pick_root).grid(row=0, column=2, padx=4)
     ttk.Label(ff, text="Save file").grid(row=1, column=0, sticky="w", padx=8, pady=4)
-    tk.Entry(ff, textvariable=save_var, width=48, bg=COL["panel"], fg=COL["fg"], relief="flat",
-             insertbackground=COL["fg"]).grid(row=1, column=1, padx=4)
+    tk.Entry(ff, textvariable=save_var, width=20, bg=COL["panel"], fg=COL["fg"], relief="flat",
+             insertbackground=COL["fg"]).grid(row=1, column=1, padx=4, sticky="we")
+    ff.columnconfigure(1, weight=1)
 
     def pick_save():
         f = filedialog.askopenfilename(title="PhantasmagoriaTrues_save.dat",
@@ -800,7 +990,6 @@ def run_gui(args):
     disp = ttk.LabelFrame(t_game, text="Display")
     disp.pack(fill="x", padx=10, pady=6)
     style_var = tk.StringVar(value=ctl.score_style)
-    hotkey_var = tk.StringVar(value=ctl.hotkey)
     overlay_var = tk.BooleanVar(value=ctl.overlay_on)
 
     def on_style():
@@ -811,34 +1000,75 @@ def run_gui(args):
                     command=on_style).grid(row=0, column=1, sticky="w")
     ttk.Radiobutton(disp, text="Normal  (12,345,678,901,234)", variable=style_var, value="comma",
                     command=on_style).grid(row=1, column=1, sticky="w")
-    ttk.Label(disp, text="Open / hide this window with").grid(row=2, column=0, sticky="w", padx=8, pady=3)
-    cb_hot = ttk.Combobox(disp, textvariable=hotkey_var, state="readonly", width=6,
-                          values=sorted(ptoverlay.HOTKEYS, key=lambda k: int(k[1:])))
-    cb_hot.grid(row=2, column=1, sticky="w")
-    cb_hot.bind("<<ComboboxSelected>>", lambda _e: ctl.set_pref("hotkey", hotkey_var.get()))
-    ttk.Label(disp, text="Show / hide the live window with").grid(row=2, column=2, sticky="e", padx=(16, 4))
-    ovkey_var = tk.StringVar(value=ctl.overlay_key)
-    cb_ovk = ttk.Combobox(disp, textvariable=ovkey_var, state="readonly", width=6,
-                          values=sorted(ptoverlay.HOTKEYS, key=lambda k: int(k[1:])))
-    cb_ovk.grid(row=2, column=3, sticky="w")
-    cb_ovk.bind("<<ComboboxSelected>>", lambda _e: (setattr(ctl, "overlay_key", ovkey_var.get()),
-                                                    ctl.set_pref("overlay_key", ovkey_var.get())))
     ttk.Checkbutton(disp, text="Show the live values window next to the game", variable=overlay_var,
                     command=lambda: ctl.set_pref("overlay", "1" if overlay_var.get() else "0")
-                    ).grid(row=3, column=0, columnspan=2, sticky="w", padx=8, pady=3)
-    exit_var = tk.BooleanVar(value=ctl.uninstall_on_exit)
-    ttk.Checkbutton(t_game, text="Remove the hook (restore the game scripts) when this program is closed",
-                    variable=exit_var,
-                    command=lambda: (setattr(ctl, "uninstall_on_exit", exit_var.get()),
-                                     ctl.set_pref("uninstall_on_exit", "1" if exit_var.get() else "0"))
-                    ).pack(anchor="w", padx=14)
+                    ).grid(row=2, column=0, columnspan=2, sticky="w", padx=8, pady=3)
+    t_keys = ttk.Frame(nb)
+    nb.add(t_keys, text="Hotkeys")
+    hk = ttk.LabelFrame(t_keys, text="Click Change, then press the key or combination (Ctrl / Shift / Alt + key)")
+    hk.pack(fill="x", padx=10, pady=10)
+    keyvars = {}
+    cap = {"on": False}
+
+    def capture(name):
+        if sys.platform != "win32":
+            messagebox.showinfo("Change key", "Capturing keys needs Windows.")
+            return
+        import ctypes
+        g = ctypes.windll.user32.GetAsyncKeyState
+        top = tk.Toplevel(root)
+        top.title("Change key")
+        top.transient(root)
+        ttk.Label(top, text="%s\n\nPress the new key or combination.\nEsc cancels." % KEY_LABELS[name],
+                  justify="center").pack(padx=30, pady=20)
+        cap["on"] = True
+        st = {"armed": False}
+
+        def done():
+            cap["on"] = False
+            top.destroy()
+
+        def poll():
+            if not cap["on"]:
+                return
+            try:
+                spec = pthotkey.poll_capture(g)
+            except Exception:
+                spec = None
+            if not st["armed"]:
+                st["armed"] = spec is None            # first wait until everything is released
+            elif spec == "Esc":
+                done()
+                return
+            elif spec:
+                ok, msg = ctl.rebind(name, spec)
+                for n_, v_ in keyvars.items():
+                    v_.set(ctl.keys[n_])
+                    state["keys"][n_] = True           # the key is still down: do not fire the action
+                refresh_key_labels()
+                log(msg)
+                done()
+                return
+            top.after(25, poll)
+        top.protocol("WM_DELETE_WINDOW", done)
+        top.after(25, poll)
+
+    for i, (name, _d) in enumerate(KEY_DEFAULTS):
+        kv = tk.StringVar(value=ctl.keys[name])
+        keyvars[name] = kv
+        ttk.Label(hk, text=KEY_LABELS[name], wraplength=200, justify="left").grid(row=i, column=0, sticky="w", padx=8, pady=2)
+        ttk.Entry(hk, textvariable=kv, state="readonly", width=14).grid(row=i, column=1, sticky="w")
+        ttk.Button(hk, text="Change", width=7, command=lambda n=name: capture(n)).grid(row=i, column=2, padx=2)
+        ttk.Button(hk, text="Default", width=7,
+                   command=lambda n=name, d=_d: (ctl.rebind(n, d), [keyvars[k].set(ctl.keys[k]) for k in keyvars],
+                                                 refresh_key_labels())).grid(row=i, column=3)
     ttk.Button(bf, text="Install hook", command=do_install).pack(side="left", padx=4)
     ttk.Button(bf, text="Remove hook", command=do_uninstall).pack(side="left", padx=4)
     ttk.Button(bf, text="Reattach", command=lambda: ctl.detach("reattaching")).pack(side="left", padx=4)
 
     # ---- Practice tab -------------------------------------------------
     t_prac = ttk.Frame(nb)
-    nb.add(t_prac, text="Practice values")
+    nb.add(t_prac, text="Values")
     pvars = {}
     beyond = tk.BooleanVar(value=ctl.ini.get("pv_beyond", "1") != "0")
     beyond.trace("w", lambda *_a: ctl.set_pref("pv_beyond", "1" if beyond.get() else "0"))
@@ -850,8 +1080,7 @@ def run_gui(args):
         remember(v, "pv_" + f.ident)
         ttk.Label(grid, text=f.label).grid(row=i, column=0, sticky="w", pady=3)
         spin(grid, v, 0, 99999999, f.step).grid(row=i, column=1, padx=8)
-        ttk.Label(grid, text="%s   (menu range %d-%d)" % (f.help, f.lo, f.hi), style="Dim.TLabel"
-                  ).grid(row=i, column=2, sticky="w")
+        ttk.Label(grid, text="(menu range %d-%d)" % (f.lo, f.hi), style="Dim.TLabel").grid(row=i, column=2, sticky="w")
     ttk.Checkbutton(t_prac, text="Allow values beyond the in-game menu range (written to the save)",
                     variable=beyond).pack(anchor="w", padx=10)
 
@@ -905,9 +1134,17 @@ def run_gui(args):
             messagebox.showerror("Save", str(ex))
     row = ttk.Frame(t_prac)
     row.pack(fill="x", padx=10, pady=10)
-    ttk.Button(row, text="Apply to running game  (F5)", command=live_apply).pack(side="left", padx=4)
-    ttk.Button(row, text="Write to save file", command=save_apply).pack(side="left", padx=4)
-    ttk.Button(row, text="Read from save file", command=save_read).pack(side="left", padx=4)
+    btn_apply = ttk.Button(row, text="Apply to running game", command=live_apply)
+    btn_apply.pack(side="left", padx=4)
+    def defaults_btn():
+        set_profile_vars(P.default_profile())
+        log("practice values set back to the defaults (rank 0, base 10000, multiply 1, subrate 100, lives 2, bombs 2); "
+            "press Apply to send them")
+    ttk.Button(row, text="Default values", command=defaults_btn).pack(side="left", padx=4)
+    row_b = ttk.Frame(t_prac)
+    row_b.pack(fill="x", padx=10, pady=2)
+    ttk.Button(row_b, text="Write to save file", command=save_apply).pack(side="left", padx=4)
+    ttk.Button(row_b, text="Read from save file", command=save_read).pack(side="left", padx=4)
 
     def copy_live():
         st_ = ctl.last_status
@@ -928,21 +1165,12 @@ def run_gui(args):
     row2 = ttk.Frame(t_prac)
     row2.pack(fill="x", padx=10, pady=2)
     ttk.Button(row2, text="Copy live values into these fields", command=copy_live).pack(side="left", padx=4)
-    ttk.Label(row2, text="reads the running game's current values, then you can edit them and apply or save",
-              style="Dim.TLabel").pack(side="left", padx=8)
-    ttk.Label(t_prac, text="The save file is only touched for these ten practice settings. Unlock flags, "
-              "wallpaper (your progress) and everything else are left alone.", style="Dim.TLabel",
-              wraplength=760).pack(anchor="w", padx=14, pady=(10, 0))
 
     # ---- Sections tab ---------------------------------------------------
     t_sec = ttk.Frame(nb)
-    nb.add(t_sec, text="Stage / boss section")
+    nb.add(t_sec, text="Section")
     sec = {"report": {}, "stage_keys": [], "items": []}
     stage_var, step_var = tk.StringVar(), tk.StringVar()
-    ttk.Label(t_sec, text="Set the zone to the one you will play in. Unlimited has no Unseen Areas. "
-              "1. Pick a stage and a starting point.  2. Press Apply (F6).  3. Start that same stage "
-              "from the game's practice menu.", style="Dim.TLabel", wraplength=760).pack(anchor="w", padx=10,
-                                                                                         pady=(10, 4))
     top = ttk.Frame(t_sec)
     top.pack(fill="x", padx=10, pady=4)
     ZONES = ["Standard", "Advanced", "Unlimited"]
@@ -972,21 +1200,19 @@ def run_gui(args):
     stepf = ttk.Frame(t_sec)
     stepf.pack(fill="x", padx=10, pady=4)
     ttk.Label(stepf, text="Boss: start from").pack(side="left")
-    cb_step = ttk.Combobox(stepf, textvariable=step_var, state="disabled", width=60)
-    cb_step.pack(side="left", padx=8)
+    cb_step = ttk.Combobox(stepf, textvariable=step_var, state="disabled", width=30)
+    cb_step.pack(side="left", padx=8, fill="x", expand=True)
     route_var = tk.StringVar()
     keep_var = tk.BooleanVar(value=ctl.keep_setup)
     routef = ttk.Frame(t_sec)
     routef.pack(fill="x", padx=10, pady=4)
     ttk.Label(routef, text="Left / right route").pack(side="left")
-    cb_route = ttk.Combobox(routef, textvariable=route_var, state="disabled", width=44)
-    cb_route.pack(side="left", padx=8)
-    ttk.Checkbutton(t_sec, text="Keep this setup when the script restarts (skips the menu and starts this section "
-                    "with these values)", variable=keep_var,
+    cb_route = ttk.Combobox(routef, textvariable=route_var, state="disabled", width=30)
+    cb_route.pack(side="left", padx=8, fill="x", expand=True)
+    ttk.Checkbutton(t_sec, text="Keep this setup when the script restarts (skips the menu)", variable=keep_var,
                     command=lambda: ctl.set_pref("keep_setup", "1" if keep_var.get() else "0")
                     ).pack(anchor="w", padx=10)
-    info_lbl = ttk.Label(t_sec, text="", style="Dim.TLabel", wraplength=760)
-    info_lbl.pack(anchor="w", padx=10, pady=2)
+    info_lbl = ttk.Label(t_sec, text="")             # never shown: kept so the selection code stays simple
 
     def load_sections():
         if not ctl.game_root or not ptpatch.find_root(ctl.game_root):
@@ -1076,7 +1302,6 @@ def run_gui(args):
             for i, lab in enumerate(st_[1:], start=1):
                 vals.append("%d  %s" % (i, lab))
             cb_step["values"] = vals
-            cb_step["values"] = vals
             step_var.set((pick_saved(cb_step, "sec_step") if restore else None) or vals[0])
             cb_step.configure(state="readonly")
             extra = ""
@@ -1157,7 +1382,8 @@ def run_gui(args):
                 pass
     sr = ttk.Frame(t_sec)
     sr.pack(fill="x", padx=10, pady=8)
-    ttk.Button(sr, text="Apply section  (F6)", command=sec_apply).pack(side="left", padx=4)
+    btn_sec = ttk.Button(sr, text="Apply section", command=sec_apply)
+    btn_sec.pack(side="left", padx=4)
     ttk.Button(sr, text="Clear", command=lambda: sec_apply(True)).pack(side="left", padx=4)
 
     # ---- Replay tab ------------------------------------------------------
@@ -1165,6 +1391,36 @@ def run_gui(args):
     nb.add(t_rep, text="Replay")
     rep_txt = tk.Text(t_rep, height=18, bg=COL["panel"], fg=COL["fg"], bd=0, font=("Courier New", 9))
     rep_info = {"info": None}
+
+    def describe_section(rec):
+        sec_ = rec["section"]
+        if not sec_["stage"]:
+            return ["section: none (normal start from the menu)"]
+        lines = ["section: %s" % ptpatch.STAGE_NAMES.get(sec_["stage"], "stage %d" % sec_["stage"])]
+        if sec_["stage"] != 10:
+            lines[0] += ", zone " + (ZONES[sec_["mode"] - 1] if sec_["mode"] in (1, 2, 3) else "from the game menu")
+        label = ""
+        try:
+            rep_ = ptpatch.stage_report(ctl.game_root, None).get(sec_["stage"]) if ctl.game_root else None
+        except Exception:
+            rep_ = None
+        if rep_:
+            if sec_["boss_site"]:
+                for b_ in rep_["bosses"]:
+                    if b_["gid"] == sec_["boss_site"]:
+                        label = b_["label"] + ("  (start-from entry %d)" % sec_["boss_step"] if sec_["boss_step"] else "")
+            else:
+                for p_ in rep_["parts"]:
+                    if p_["k"] == sec_["part_start"] and p_["blk"] == (sec_["part_blk"] or p_["blk"]):
+                        label = p_["label"]
+                        break
+        if not label:
+            label = ("boss %d" % sec_["boss_site"]) if sec_["boss_site"] else ("part %d" % sec_["part_start"])
+        lines.append("start:   " + label)
+        if sec_["route_len"]:
+            lines.append("route:   " + " ".join("L" if (sec_["route"] >> i_) & 1 else "R" for i_ in range(sec_["route_len"])))
+        lines.append("menu:    %s" % ("skipped (quick start)" if sec_["quick"] else "played through"))
+        return lines
 
     def open_replay():
         f = filedialog.askopenfilename(title="Replay file", filetypes=[("replay", "*.dat"), ("all", "*.*")])
@@ -1177,9 +1433,41 @@ def run_gui(args):
         lines = ["file: %s" % f, "found via: %s" % (info.how or "nothing")]
         lines += ["warning: " + w for w in info.warnings]
         if info.profile:
-            lines.append("")
+            lines += ["", "STARTING VALUES (practice menu settings stored in the replay)"]
             for fld in P.FIELDS:
-                lines.append("%-18s %10d" % (fld.label, info.profile[fld.ident]))
+                lines.append("  %-18s %10d" % (fld.label, info.profile[fld.ident]))
+            rec = info.record
+            if rec is None:
+                lines += ["", "No PT Practice record: this replay was recorded without the hook, so the values",
+                          "applied during the run, the section and the final values are not in it."]
+            else:
+                lines += ["", "PT PRACTICE RECORD (the hook plays the replay back with exactly this)"]
+                lines += ["  " + l_ for l_ in describe_section(rec)]
+                lines.append("  frames waited before the start: %d" % rec["wait"])
+                if rec["events"]:
+                    lines.append("  values applied by PT Practice:")
+                    for ev in rec["events"]:
+                        sec_t = ev["frame"] / 60.0
+                        lines.append("    frame %6d (%d:%04.1f)  %s" % (ev["frame"], int(sec_t // 60), sec_t % 60, ", ".join(
+                            "%s %d" % (P.FIELD_BY_ID[k_].label, v_) for k_, v_ in sorted(ev["values"].items()))))
+                else:
+                    lines.append("  no values were applied by PT Practice")
+                fin = rec["final"]
+                lines += ["", "FINAL VALUES (end of the run)"]
+                if fin is None:
+                    lines.append("  not stored")
+                else:
+                    secs = fin["frames"] / 60.0
+                    lines += ["  %-18s %s" % ("Score", ptoverlay.fmt_score(fin["score"], style_var.get())),
+                              "  %-18s %10d" % ("Lives", fin["lives"]), "  %-18s %10d" % ("Bombs", fin["bombs"]),
+                              "  %-18s %10d" % ("Graze gauge", fin["graze"]), "  %-18s %10d" % ("Base", fin["base"]),
+                              "  %-18s %10d" % ("Multiply", fin["multiply"]), "  %-18s %10d" % ("Subrate", fin["subrate"]),
+                              "  %-18s %10d" % ("Red level", fin["red"]), "  %-18s %10d" % ("1UP cycle", fin["cycle"]),
+                              "  %-18s %10d" % ("1UP gauge %", fin["up_gauge"]),
+                              "  %-18s %10d" % ("Bomb gauge %", fin["bomb_gauge"]),
+                              "  %-18s %10d" % ("Point items", fin["point_count"]),
+                              "  %-18s %10d" % ("Rate items", fin["rate_count"]),
+                              "  %-18s %d:%04.1f" % ("Time", int(secs // 60), secs % 60)]
         rep_txt.insert("end", "\n".join(lines))
         rep_txt.configure(state="disabled")
 
@@ -1188,7 +1476,11 @@ def run_gui(args):
         if not info or not info.profile:
             log("open a replay first")
             return
-        set_profile_vars(info.profile)
+        prof = dict(info.profile)
+        if info.record:
+            for ev in info.record["events"]:
+                prof.update(ev["values"])
+        set_profile_vars(prof)
         beyond.set(True)
         nb.select(t_prac)
         log("replay values loaded into the Practice tab")
@@ -1198,11 +1490,95 @@ def run_gui(args):
     ttk.Button(rb, text="Use these values", command=use_replay).pack(side="left", padx=4)
     rep_txt.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
+    # ---- Enemy queue tab -----------------------------------------------------------
+    import ptqueue
+    t_q = ttk.Frame(nb)
+    nb.add(t_q, text="Queue")
+    SQ, GAP = 22, 3
+    qcv = tk.Canvas(t_q, width=16 * (SQ + GAP) + GAP, height=16 * (SQ + GAP) + GAP, bg=COL["bg"],
+                    highlightthickness=0)
+    qcv.pack(padx=12, pady=(12, 4))
+    qcells = []
+    for i_ in range(256):
+        x_, y_ = GAP + (i_ % 16) * (SQ + GAP), GAP + (i_ // 16) * (SQ + GAP)
+        qcells.append(qcv.create_rectangle(x_, y_, x_ + SQ, y_ + SQ, fill=ptqueue.COLORS["empty"],
+                                           outline=ptqueue.COLORS["empty"], width=2))
+    qleg = ttk.Frame(t_q)
+    qleg.pack(padx=12, pady=2)
+    for txt_, key_ in (("enemy", "enemy"), ("zero-delay shots", "zero"), ("canceller", "canceller"),
+                       ("vanishing", "gone")):
+        tk.Label(qleg, text="  ", bg=ptqueue.COLORS[key_]).pack(side="left", padx=(8, 3))
+        ttk.Label(qleg, text=txt_).pack(side="left")
+    tk.Label(qleg, text="  ", bg=COL["bg"], highlightthickness=2,
+             highlightbackground=ptqueue.COLORS["exposed"]).pack(side="left", padx=(12, 3))
+    ttk.Label(qleg, text="runs after a canceller").pack(side="left")
+    q_info = ttk.Label(t_q, text="", style="Dim.TLabel")
+    q_info.pack(padx=12, pady=2)
+    qs = {"snap": None, "scan": ptqueue.DelayScan(ctl.game_root), "cache": {}, "checked": None, "last": None}
+
+    def q_hover(e_):
+        c_, r_ = (e_.x - GAP) // (SQ + GAP), (e_.y - GAP) // (SQ + GAP)
+        sn_ = qs["snap"]
+        if sn_ is None or not (0 <= c_ < 16 and 0 <= r_ < 16):
+            return
+        en_ = sn_.by_slot().get(r_ * 16 + c_)
+        q_info.configure(text="slot %d  %s" % (r_ * 16 + c_, "free" if en_ is None else
+                                                en_.short + ("   (zero-delay shots)" if en_.zero else "")))
+    qcv.bind("<Motion>", q_hover)
+
+    def q_demo_reader():
+        if "demo" not in qs:
+            sl_ = {0: {"id": 1, "path": "C:\\g\\GameData\\SystemData\\SetExtendItem.txt"}}
+            for k_ in range(1, 11):
+                sl_[k_] = {"id": k_ + 1, "path": "C:\\g\\GameData\\EnemyData\\Zako\\Stage4\\Enemy04%d.txt" % (k_ % 6 + 1)}
+            sl_[13] = {"id": 40, "path": "C:\\g\\GameData\\EnemyData\\Zako\\Stage4\\Enemy043.txt", "vanish": 1}
+            qs["demo"] = ptqueue.build_image(sl_)
+            for k_ in (3, 7):
+                qs["scan"].cache[sl_[k_]["path"]] = set([ptqueue.ALL])
+        return qs["demo"].read
+
+    def queue_tick():
+        try:
+            if nb.select() == str(t_q):
+                rd_ = q_demo_reader() if ctl.demo else (ctl.proc.read if ctl.proc is not None else None)
+                if rd_ is None:
+                    snap_ = None
+                    q_info.configure(text="not attached to a game")
+                else:
+                    if not ctl.demo and qs["checked"] is not ctl.proc:
+                        qs["checked"] = ctl.proc
+                        qs["why"] = ptqueue.check_version(rd_)
+                    snap_ = ptqueue.decode_snapshot(rd_, qs["cache"]) if not qs.get("why") or ctl.demo else None
+                    if qs.get("why") and not ctl.demo:
+                        q_info.configure(text=qs["why"])
+                    elif snap_ is not None and not snap_.ok:
+                        q_info.configure(text=snap_.error)
+                        snap_ = None
+                qs["scan"].game_root = ctl.game_root
+                st_ = ctl.last_status or {}
+                md_ = (st_.get("read") or {}).get("TR_R_Mode")
+                qs["scan"].mode = int(md_) if md_ is not None and st_.get("hook") else None
+                qs["snap"] = snap_
+                bys_ = {} if snap_ is None else snap_.by_slot()
+                if snap_ is not None:
+                    ptqueue.classify(snap_, ptqueue.DEFAULT_CANCELLERS, qs["scan"].is_zero)
+                for i_, c_ in enumerate(qcells):
+                    fill_, line_ = ptqueue.cell_style(bys_.get(i_))
+                    key_ = (fill_, line_)
+                    if qs["last"] is None or qs["last"][i_] != key_:
+                        qcv.itemconfigure(c_, fill=fill_, outline=line_ or fill_)
+                        if qs["last"] is None:
+                            qs["last"] = [None] * 256
+                        qs["last"][i_] = key_
+        except Exception as ex:
+            q_info.configure(text="error: %s" % ex)
+        root.after(50, queue_tick)
+
     # ---- Bonus tab ---------------------------------------------------------------
     t_bon = ttk.Frame(nb)
-    nb.add(t_bon, text="Clear bonus")
+    nb.add(t_bon, text="Bonus")
     bvars = dict((k, tk.StringVar(value=v)) for k, v in (
-        ("points", "0"), ("rates", "0"), ("base", "10000"), ("subrate", "100"), ("lives", "3"), ("bombs", "2"),
+        ("points", "0"), ("rates", "0"), ("base", "10000"), ("subrate", "100"), ("lives", "2"), ("bombs", "2"),
         ("score", "0")))
     for k_, v_ in bvars.items():
         v_.set(ctl.ini.get("bon_" + k_, v_.get()))
@@ -1220,11 +1596,11 @@ def run_gui(args):
             cb_bstage["values"] = ["%d  %s" % (n_, ptpatch.STAGE_NAMES[n_]) for n_ in ptbonus.NORMAL_STAGES]
         bstage_var.set(cb_bstage["values"][0])
         recalc()
-    ttk.Radiobutton(mf, text="Stages 1-6 and Unseen Areas (sub rate counts: SubRate / 200, at least 1)",
+    ttk.Radiobutton(mf, text="Stages 1-6, Unseen Areas (sub rate: SubRate / 200, min 1)",
                     variable=mode_var, value="normal", command=set_mode).grid(row=0, column=0, sticky="w", padx=8)
     ttk.Radiobutton(mf, text="Terminus (sub rate is ignored, always 1)", variable=mode_var, value="terminus",
                     command=set_mode).grid(row=1, column=0, sticky="w", padx=8)
-    cb_bstage = ttk.Combobox(mf, textvariable=bstage_var, state="readonly", width=26)
+    cb_bstage = ttk.Combobox(mf, textvariable=bstage_var, state="readonly", width=14)
     cb_bstage.grid(row=0, column=1, rowspan=2, padx=12)
     bg_ = ttk.Frame(t_bon)
     bg_.pack(fill="x", padx=10, pady=4)
@@ -1232,8 +1608,8 @@ def run_gui(args):
                                   ("base", "Base"), ("subrate", "Rate (subrate %)"), ("lives", "Lives left"),
                                   ("bombs", "Bombs left"), ("score", "Score before bonus"))):
         ttk.Label(bg_, text=lab).grid(row=i // 2, column=(i % 2) * 2, sticky="e", padx=(8, 4), pady=3)
-        spin(bg_, bvars[k], 0, 999999999999, 1, 14).grid(row=i // 2, column=(i % 2) * 2 + 1, sticky="w")
-    bon_txt = tk.Text(t_bon, height=11, bg=COL["panel"], fg=COL["fg"], bd=0, font=("Courier New", 9))
+        spin(bg_, bvars[k], 0, 999999999999, 1, 11).grid(row=i // 2, column=(i % 2) * 2 + 1, sticky="w")
+    bon_txt = tk.Text(t_bon, height=11, width=40, bg=COL["panel"], fg=COL["fg"], bd=0, font=("Courier New", 9))
     bon_txt.pack(fill="x", padx=10, pady=6)
 
     def recalc(*_a):
@@ -1279,8 +1655,6 @@ def run_gui(args):
     bb = ttk.Frame(t_bon)
     bb.pack(fill="x", padx=10, pady=4)
     ttk.Button(bb, text="Fill from running game", command=bonus_from_live).pack(side="left", padx=4)
-    ttk.Label(t_bon, text="Counts are the ones the game keeps for the result screen: items collected while no "
-              "boss is on screen.", style="Dim.TLabel", wraplength=760).pack(anchor="w", padx=14)
 
     # ---- log -----------------------------------------------------------------
     log_box = tk.Text(root, height=6, bg=COL["panel"], fg=COL["fg"], bd=0, font=("Courier New", 9),
@@ -1376,55 +1750,88 @@ def run_gui(args):
         log("live window %s" % ("shown" if overlay_var.get() else "hidden"))
 
     def resend_if_restarted(s_):
-        """After a restart of the script the TR_* values are blank again: put the armed setup back."""
+        """After a restart of the script the TR_* values are blank again: put the armed setup back.
+        A real restart wipes the marker AND starts the hook's frame counter over (it is in the first few seconds of
+        a run, or lower than before); a blank marker deep into a run is not a restart and is left alone."""
+        fr = (s_ or {}).get("read", {}).get("TR_R_Frame")
+        last = state.get("last_frame")
+        if fr is not None:
+            state["last_frame"] = fr
         a_ = ctl.armed
         if not a_ or not keep_var.get() or not s_ or not s_.get("bridge"):
             return
-        if s_.get("quick") != 0.0:
+        if s_.get("mark") != 0.0:           # still 1: nothing was wiped, nothing to send again
             return
+        if fr is None or not (fr < 300 or (last is not None and fr < last)):
+            return                          # the frame counter is far into a run: values were not lost by a restart
         now = time.time()
-        if now - state["last_resend"] < 0.3:
+        if now - state["last_resend"] < 1.0:
             return
         state["last_resend"] = now
         if a_.get("profile"):
             ctl.bridge.send_profile(a_["profile"])
         probs = send_armed(a_["section"], quiet=True)
+        ctl.bridge.set_mark()
         log("script restart detected: section and values sent again" if not probs else
             "re-send problems: " + "; ".join(probs))
 
     def on_close():
-        if ctl.uninstall_on_exit and ctl.game_root:
+        if ctl.game_root:
             try:
                 ptpatch.uninstall(ctl.game_root)
             except Exception:
                 pass
         root.destroy()
     root.protocol("WM_DELETE_WINDOW", on_close)
+    import atexit
+
+    def remove_hook_at_exit():
+        """Last resort for any other way the program ends (the hook must never stay behind)."""
+        try:
+            if ctl.game_root and ptpatch.is_installed(ptpatch.find_root(ctl.game_root)):
+                ptpatch.uninstall(ctl.game_root)
+        except Exception:
+            pass
+    atexit.register(remove_hook_at_exit)
 
     # ---- loop -------------------------------------------------------------------
-    state = {"last_attach": 0.0, "keys": {}, "last_resend": 0.0}
+    state = {"last_attach": 0.0, "keys": {}, "last_resend": 0.0, "last_frame": None}
+
+    def act_endpat():
+        log(ctl.command("endpat"))
+
+    def act_gameover():
+        log(ctl.command("gameover"))
+
+    def refresh_key_labels():
+        btn_apply.configure(text="Apply to running game  (%s)" % ctl.keys["apply"])
+        btn_sec.configure(text="Apply section  (%s)" % ctl.keys["section"])
+
+    actions = {"window": toggle_window, "overlay": toggle_overlay, "apply": live_apply, "section": sec_apply,
+               "endpat": act_endpat, "gameover": act_gameover}
 
     def hotkeys():
-        if sys.platform != "win32":
+        if sys.platform != "win32" or cap["on"]:
             return
         try:
             import ctypes
             g = ctypes.windll.user32.GetAsyncKeyState
-            for vk, fn in ((0x74, live_apply), (0x75, sec_apply),        # F5, F6
-                           (ptoverlay.HOTKEYS[ctl.hotkey], toggle_window),
-                           (ptoverlay.HOTKEYS[ctl.overlay_key], toggle_overlay)):
-                r_ = g(vk)
-                down = bool(r_ & 0x8000)
-                # bit 0 also catches a tap shorter than one polling interval
-                if (down and not state["keys"].get(vk)) or (not down and (r_ & 1)):
+            for name, fn in actions.items():
+                bind = pthotkey.parse(ctl.keys[name])
+                if bind is None:
+                    continue
+                down, tapped = pthotkey.is_down(bind, g)
+                # a tap shorter than one polling interval is caught by bit 0
+                if (down and not state["keys"].get(name)) or (not down and tapped):
                     fn()
-                state["keys"][vk] = down
+                state["keys"][name] = down
         except Exception:
             pass
 
     def hot_tick():
         hotkeys()
         root.after(25, hot_tick)
+    root.after(200, queue_tick)
 
     def tick():
         now = time.time()
@@ -1487,6 +1894,7 @@ def run_gui(args):
     except Exception:
         pass
     nb.bind("<<NotebookTabChanged>>", lambda _e: ctl.set_pref("tab", str(nb.index(nb.select()))))
+    refresh_key_labels()
     root.after(100, tick)
     root.after(25, hot_tick)
     root.mainloop()

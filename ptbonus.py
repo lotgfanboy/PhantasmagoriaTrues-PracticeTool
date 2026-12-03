@@ -9,7 +9,7 @@ ptbonus - the stage-clear bonus of Phantasmagoria Trues, taken from StageResultS
 
   Clear bonus    = rate ^ 2
   Base bonus     = floor(Base / 100) * rate * multi
-  Lifeline bonus = (lives * 4 + bombs) * 111 * point * rate * stage number
+  Lifeline bonus = ((lives + 1) * 4 + bombs) * 111 * point * rate * stage number
 
 The script contains `if(stagenum==10){floor(itempoint/200);}` for Terminus. That line computes a value and
 throws it away, so Terminus uses Base / 100 as well; only the sub rate differs.
@@ -54,7 +54,7 @@ def calc(stage, point_items, rate_items, base, subrate_pct, lives, bombs, score=
     b.clear = b.rate * b.rate
     bp = int(math.floor(float(base) / 100.0))
     b.base = bp * b.rate * multi
-    life_base = (max(0, int(lives)) * 4 + max(0, int(bombs))) * 111
+    life_base = ((max(0, int(lives)) + 1) * 4 + max(0, int(bombs))) * 111
     b.lifeline = life_base * point * b.rate * b.stage
     b.total = b.clear + b.base + b.lifeline
     b.final_score = float(score) + b.total

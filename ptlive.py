@@ -51,7 +51,9 @@ class Bridge(object):
         rd = dict((k, d[k].value if k in d and d[k].vtype == 0 else None) for k in P.READ_KEYS)
         hook_ver = rd.get("TR_R_Ver")
         return {"ok": not err, "error": err, "hud": hud, "read": rd, "bridge": P.BRIDGE_SEQ in d,
+                "mark": d[P.BRIDGE_MARK].value if P.BRIDGE_MARK in d and d[P.BRIDGE_MARK].vtype == 0 else None,
                 "quick": d[P.BRIDGE_QUICK].value if P.BRIDGE_QUICK in d and d[P.BRIDGE_QUICK].vtype == 0 else None,
+                "play_mode": d["PlayMode"].value if "PlayMode" in d and d["PlayMode"].vtype == 0 else None,
                 "hook": bool(hook_ver) and int(hook_ver) == P.HOOK_VERSION,
                 "hook_version": int(hook_ver) if hook_ver else 0,
                 # the running script keeps these in common data: this is how we know it is Phantasmagoria Trues
@@ -86,7 +88,22 @@ class Bridge(object):
         r = self._put(P.BRIDGE_SEQ, nxt)
         if r:
             problems.append("seq: " + r)
+        self.set_mark()
         return problems
+
+    def set_mark(self):
+        """Tells us later whether the script was restarted (a restart blanks every TR_ value, this one included)."""
+        return self._put(P.BRIDGE_MARK, 1)
+
+    def send_command(self, bit):
+        """One-shot hook command (P.CMD_ENDPAT / P.CMD_GAMEOVER): a mask with just that bit, then a new sequence."""
+        cur, err = self.live.find(P.BRIDGE_SEQ)
+        if cur is None:
+            return "bridge keys are not present (%s)" % err
+        r = self._put(P.BRIDGE_MASK, 1 << bit)
+        if r:
+            return "mask: " + r
+        return self._put(P.BRIDGE_SEQ, (int(cur.value) + 1) % 1000000)
 
     def send_section(self, stage, part_start=1, part_blk=0, boss_site=0, boss_blk=0, boss_part=0, boss_step=0,
                      route=None, mode=None, quick=False, boss_bgm=False, enter_part=0):
@@ -105,6 +122,7 @@ class Bridge(object):
             r = self._put(key, v)
             if r:
                 problems.append("%s: %s" % (key, r))
+        self.set_mark()
         return problems
 
 
@@ -116,7 +134,7 @@ class SimGame(object):
 
     def __init__(self):
         keys = ["TR_Seq", "TR_Mask", "TR_Stage", "TR_PartStart", "TR_PartBlk", "TR_BossSite", "TR_BossBlk",
-                "TR_BossPart", "TR_BossStep", "TR_Route", "TR_RouteLen", "TR_Mode", "TR_Quick", "TR_BossBgm", "TR_EnterPart"] + [P.BRIDGE_KEYS[f.ident] for f in P.FIELDS] + list(P.READ_KEYS)
+                "TR_BossPart", "TR_BossStep", "TR_Route", "TR_RouteLen", "TR_Mode", "TR_Quick", "TR_BossBgm", "TR_EnterPart", "TR_Mark"] + [P.BRIDGE_KEYS[f.ident] for f in P.FIELDS] + list(P.READ_KEYS)
         vals = [("Score", 1234567.0), ("SubRate", 100.0), ("Rate", 100.0),
                 ("ItemPoint", 10000.0), ("RED", 0.0), ("Memory_Others", 0.0)] + [(k, 0.0) for k in keys]
         self.img = ptgame.build_image(vals)
@@ -127,6 +145,8 @@ class SimGame(object):
                          extend_1up=1400, itempoint_getcount=0, itemmulti_getcount=0,
                          graze=0, red=0, extend_bomb=1000)
         self.applied = []
+        self.frame = 0
+        self.commands = []
 
     def _real(self, key):
         return self.live.reals([key])[0][key]
@@ -142,16 +162,20 @@ class SimGame(object):
         for key, val in (("TR_R_Ver", P.HOOK_VERSION), ("TR_R_Lives", v["lives"]), ("TR_R_Bombs", v["bombs"]),
                          ("TR_R_Graze", v["graze"]), ("TR_R_UpGauge", up), ("TR_R_BombGauge", bg),
                          ("TR_R_Cycle", (v["extend_1up"] - 1400) // 50), ("TR_R_PointCount", v.get("pcount", 0)),
-                         ("TR_R_RateCount", v.get("rcount", 0)), ("TR_R_Red", v["red"]), ("TR_R_Mode", 0), ("TR_R_Stage", 0)):
+                         ("TR_R_RateCount", v.get("rcount", 0)), ("TR_R_Red", v["red"]), ("TR_R_Mode", 0), ("TR_R_Stage", 0), ("TR_R_Frame", self.frame)):
             self._set(key, val)
 
     def tick(self):
+        self.frame += 1
         self.publish()
         seq = self._real("TR_Seq")
         if seq == self.last_seq:
             return
         self.last_seq = seq
         mask = int(self._real("TR_Mask"))
+        for bit in (P.CMD_ENDPAT, P.CMD_GAMEOVER):
+            if (mask >> bit) & 1:
+                self.commands.append(bit)
         for bit, f in enumerate(P.FIELDS):
             if not (mask >> bit) & 1:
                 continue
